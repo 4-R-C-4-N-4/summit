@@ -277,6 +277,16 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(dir);
     }
+    #[cfg(not(unix))]
+    #[test]
+    fn limited_policy_fails_closed_without_space_check() {
+        let policy = StoragePolicy::limited(10, 10);
+        assert!(policy.reserve(1, &std::env::temp_dir()).is_err());
+    }
+    // Limited (mobile) policies check free disk space, which is only
+    // implemented on unix; elsewhere they fail closed (see
+    // limited_policy_fails_closed_without_space_check).
+    #[cfg(unix)]
     #[test]
     fn rejects_unavailable_disk_space() {
         let policy = StoragePolicy::limited(u64::MAX, u64::MAX);
@@ -285,6 +295,10 @@ mod tests {
             .is_err());
         assert!(policy.reserve(1, std::path::Path::new("/tmp")).is_ok());
     }
+    // Limited (mobile) policies check free disk space, which is only
+    // implemented on unix; elsewhere they fail closed (see
+    // limited_policy_fails_closed_without_space_check).
+    #[cfg(unix)]
     #[test]
     fn concurrent_reservations_cannot_exceed_budget() {
         let policy = StoragePolicy::limited(10, 10);

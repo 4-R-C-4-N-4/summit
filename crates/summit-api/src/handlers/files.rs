@@ -298,6 +298,10 @@ mod upload_tests {
         app.oneshot(request).await.unwrap().status()
     }
 
+    // Limited (mobile) policies check free disk space, which is only
+    // implemented on unix; elsewhere they fail closed (see
+    // limited_policy_fails_closed_without_space_check).
+    #[cfg(unix)]
     #[tokio::test]
     async fn mobile_policy_rejects_file_over_limit() {
         let state = state_with_policy(summit_services::StoragePolicy::mobile());
@@ -312,6 +316,10 @@ mod upload_tests {
         assert_eq!(written, 0);
     }
 
+    // Limited (mobile) policies check free disk space, which is only
+    // implemented on unix; elsewhere they fail closed (see
+    // limited_policy_fails_closed_without_space_check).
+    #[cfg(unix)]
     #[tokio::test]
     async fn mobile_policy_accepts_small_upload() {
         let state = state_with_policy(summit_services::StoragePolicy::mobile());

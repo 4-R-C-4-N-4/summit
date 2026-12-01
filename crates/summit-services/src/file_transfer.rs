@@ -692,6 +692,10 @@ mod tests {
         (meta_hash, meta, data)
     }
 
+    // Limited (mobile) policies check free disk space, which is only
+    // implemented on unix; elsewhere they fail closed (see
+    // limited_policy_fails_closed_without_space_check).
+    #[cfg(unix)]
     #[tokio::test]
     async fn clear_in_progress_drops_active_assemblies_and_budget() {
         let dir = temp_dir("clear-in-progress");
@@ -714,6 +718,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    // Limited (mobile) policies check free disk space, which is only
+    // implemented on unix; elsewhere they fail closed (see
+    // limited_policy_fails_closed_without_space_check).
+    #[cfg(unix)]
     #[tokio::test]
     async fn cache_and_staging_share_budget_and_release_it() {
         let dir = temp_dir("shared-budget");
