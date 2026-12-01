@@ -4,7 +4,8 @@ Current state (latest first; older entries below are historical):
 - Branch feat/android-app builds a debug APK (`cd android && ./gradlew :app:testDebugUnitTest :app:assembleDebug`) with an arm64 JNI library and offline Zenith UI. Rust: workspace fmt/clippy clean, tests green. Android: JVM 15 tests, device 21 tests on the Galaxy S21, 0 failures/skips.
 - On the S21 (Android 11) the app starts sharing, is discovered by the desktop, trusts after key comparison, and exchanges directed messages both ways over shared Wi-Fi.
 - Shell build passed the full smoke over Wi-Fi Direct with no router. App support is a proposed "Direct mode" slice.
-- Next: UI work (docs/ANDROID-APP-WORKPLAN.md P0-1..P0-5), then files, then Direct mode. Not verified: reconnect, screen-off and process death in the app, files, 16 KiB-page device, phone to phone, CI on GitHub, signed release.
+- Next: UI work (docs/ANDROID-APP-WORKPLAN.md P0-1..P0-5), then files, then Direct mode. Not verified: reconnect, screen-off and process death in the app, files, 16 KiB-page device, phone to phone, signed release.
+- PR #3 (feat/android-app -> main): every CI check green at aa5a45e — Test Suite, Integration (58 passed, not skipped), macOS/Windows/Android arm64 builds, Android debug (JVM tests + APK packaging checks), instrumentation (21 tests executed on an API 35 x86_64 emulator with arm64 translation).
 
 History
 
