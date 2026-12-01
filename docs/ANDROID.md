@@ -87,21 +87,7 @@ app (rung 4) does.
 
 ### Rung 4: the app
 
-Smallest useful shell (Kotlin, ~300 lines):
-
-- Foreground service (`connectedDevice` type) that holds a
-  `WifiManager.MulticastLock` and a partial wake lock while running.
-- JNI shim over `libsummit`: `start(configJson, dataDir) -> handle`,
-  `stop(handle)`. The service gives it `context.filesDir`, since Android apps
-  have no `$HOME`.
-- WebView showing the existing Zenith React build, talking to the node's
-  local API. Zenith only talks HTTP to the API, so the UI comes nearly free.
-- Compute disabled. An API auth token is required before shipping, because
-  any app on the phone can reach 127.0.0.1.
-
-`android-smoke.sh` keeps working against the app: point it at the app's API
-port via `adb forward` instead of launching the binary. That gives the same
-staged diagnosis for the shipped configuration.
+See the [Android app specification](ANDROID-APP.md) for the proposed APK, security boundary, release process and device acceptance gates. The shell smoke test above is available today; app-mode testing still needs to be implemented.
 
 ## Known gaps
 

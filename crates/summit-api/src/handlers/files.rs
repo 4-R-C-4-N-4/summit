@@ -9,8 +9,8 @@ use summit_services::SendTarget;
 
 use super::ApiState;
 
-/// Maximum upload size per file (256 MB).
-const MAX_UPLOAD_BYTES: usize = 256 * 1024 * 1024;
+/// Bound on the small JSON `target` field, independent of the file policy.
+const MAX_TARGET_BYTES: usize = 4096;
 
 // ── /send ─────────────────────────────────────────────────────────────────────
 
@@ -28,8 +28,11 @@ pub async fn handle_send(
     let mut file_data = Vec::new();
     let mut filename = String::from("uploaded_file");
     let mut target = SendTarget::Broadcast;
+    // Desktop's default policy is unlimited (`None`); mobile enforces a cap.
+    // Checked per chunk so we stop reading before buffering an oversized file.
+    let max_upload_bytes = state.cache.policy().max_file().map(|n| n as usize);
 
-    while let Some(field) = multipart
+    while let Some(mut field) = multipart
         .next_field()
         .await
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?
@@ -37,27 +40,40 @@ pub async fn handle_send(
         let field_name = field.name().unwrap_or("").to_string();
 
         if field_name == "target" {
-            let target_str = field
-                .text()
+            let mut target_data = Vec::new();
+            while let Some(data) = field
+                .chunk()
                 .await
+                .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?
+            {
+                if data.len() > MAX_TARGET_BYTES - target_data.len() {
+                    return Err((StatusCode::PAYLOAD_TOO_LARGE, "target is too large".into()));
+                }
+                target_data.extend_from_slice(&data);
+            }
+            let target_str = std::str::from_utf8(&target_data)
                 .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
-            target = serde_json::from_str(&target_str)
+            target = serde_json::from_str(target_str)
                 .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid target: {e}")))?;
         } else {
             if let Some(name) = field.file_name() {
                 filename = sanitize_filename(name);
             }
-            let data = field
-                .bytes()
+            while let Some(data) = field
+                .chunk()
                 .await
-                .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
-            if file_data.len() + data.len() > MAX_UPLOAD_BYTES {
-                return Err((
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    format!("file exceeds {} byte limit", MAX_UPLOAD_BYTES),
-                ));
+                .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?
+            {
+                if let Some(max) = max_upload_bytes {
+                    if data.len() > max - file_data.len() {
+                        return Err((
+                            StatusCode::PAYLOAD_TOO_LARGE,
+                            format!("file exceeds {} byte limit", max),
+                        ));
+                    }
+                }
+                file_data.extend_from_slice(&data);
             }
-            file_data.extend_from_slice(&data);
         }
     }
 
@@ -192,6 +208,132 @@ pub async fn handle_files(State(state): State<ApiState>) -> Json<FilesResponse> 
         received,
         in_progress,
     })
+}
+
+#[cfg(test)]
+mod upload_tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::Request;
+    use axum::routing::post;
+    use axum::Router;
+    use std::sync::Arc;
+    use tower::ServiceExt;
+
+    /// Build an `ApiState` whose cache/reassembler share the given policy,
+    /// as `Node::start` wires them in production.
+    fn state_with_policy(policy: summit_services::StoragePolicy) -> ApiState {
+        let (chunk_tx, mut chunk_rx) = tokio::sync::mpsc::channel(64);
+        let (replay_tx, replay_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (shutdown_tx, _shutdown_rx) = tokio::sync::broadcast::channel(1);
+        std::mem::forget(replay_rx);
+        // Drain outgoing chunks so large test uploads don't block on a full
+        // channel with nobody reading (no real send worker in this test).
+        tokio::spawn(async move { while chunk_rx.recv().await.is_some() {} });
+
+        let tmp = std::env::temp_dir().join(format!(
+            "summit-api-upload-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let cache =
+            summit_services::ChunkCache::with_policy(tmp.join("cache"), policy.clone()).unwrap();
+        let reassembler = Arc::new(summit_services::FileReassembler::with_policy(
+            tmp.join("files"),
+            policy,
+        ));
+
+        ApiState {
+            sessions: summit_services::new_session_table(),
+            cache,
+            registry: summit_services::new_registry(),
+            chunk_tx,
+            reassembler,
+            trust: summit_services::TrustRegistry::new(),
+            untrusted_buffer: summit_services::UntrustedBuffer::new(),
+            message_store: summit_services::MessageStore::new(),
+            compute_store: summit_services::ComputeStore::new(),
+            keypair: Arc::new(summit_core::crypto::Keypair::generate()),
+            file_transfer_path: tmp.join("received"),
+            enabled_services: vec![],
+            replay_tx,
+            shutdown_tx,
+        }
+    }
+
+    fn multipart_body(boundary: &str, filename: &str, data: &[u8]) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        body.extend_from_slice(data);
+        body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+        body
+    }
+
+    async fn post_upload(state: ApiState, data: &[u8]) -> StatusCode {
+        let boundary = "SummitTestBoundary";
+        let app = Router::new()
+            .route(
+                "/send",
+                post(handle_send).layer(axum::extract::DefaultBodyLimit::disable()),
+            )
+            .with_state(state);
+        let body = multipart_body(boundary, "test.bin", data);
+        let request = Request::builder()
+            .method("POST")
+            .uri("/send")
+            .header(
+                "content-type",
+                format!("multipart/form-data; boundary={boundary}"),
+            )
+            .body(Body::from(body))
+            .unwrap();
+        app.oneshot(request).await.unwrap().status()
+    }
+
+    // Limited (mobile) policies check free disk space, which is only
+    // implemented on unix; elsewhere they fail closed (see
+    // limited_policy_fails_closed_without_space_check).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mobile_policy_rejects_file_over_limit() {
+        let state = state_with_policy(summit_services::StoragePolicy::mobile());
+        let received_dir = state.file_transfer_path.clone();
+        let oversized = vec![0u8; summit_services::MOBILE_MAX_FILE_SIZE as usize + 1];
+        let status = post_upload(state, &oversized).await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+        // Nothing should have been written to disk.
+        let written = std::fs::read_dir(&received_dir)
+            .map(|d| d.count())
+            .unwrap_or(0);
+        assert_eq!(written, 0);
+    }
+
+    // Limited (mobile) policies check free disk space, which is only
+    // implemented on unix; elsewhere they fail closed (see
+    // limited_policy_fails_closed_without_space_check).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mobile_policy_accepts_small_upload() {
+        let state = state_with_policy(summit_services::StoragePolicy::mobile());
+        let status = post_upload(state, b"small file contents").await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn desktop_policy_accepts_file_over_mobile_limit() {
+        let state = state_with_policy(summit_services::StoragePolicy::unlimited());
+        let oversized = vec![0u8; summit_services::MOBILE_MAX_FILE_SIZE as usize + 1];
+        let status = post_upload(state, &oversized).await;
+        assert_eq!(status, StatusCode::OK);
+    }
 }
 
 #[cfg(test)]

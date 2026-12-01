@@ -34,6 +34,7 @@ fi
 exec ip netns exec summit-a env \
     ADB='$PWD/scripts/testing/fake-adb' \
     FAKE_ADB_NETNS=summit-b \
+    FAKE_ADB_STATE='$phone_dir/adb-state' \
     PHONE_DIR='$phone_dir' \
     PHONE_BIN_DIR='$target_dir/debug' \
     HOST_BIN_DIR='$target_dir/debug' \

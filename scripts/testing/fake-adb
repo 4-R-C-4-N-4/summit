@@ -38,7 +38,9 @@ case "$cmd" in
             [[ -f "$STATE/fwd-$port" ]] && kill "$(cat "$STATE/fwd-$port")" 2>/dev/null
             rm -f "$STATE/fwd-$port"
         else
+            if [[ "$1" == "--no-rebind" ]]; then shift; fi
             local_port="${1#tcp:}" remote_port="${2#tcp:}"
+            [[ ! -e "$STATE/fwd-$local_port" ]] || exit 1
             socat "TCP-LISTEN:$local_port,bind=127.0.0.1,fork,reuseaddr" \
                 "EXEC:ip netns exec $NS socat STDIO TCP4\\:127.0.0.1\\:$remote_port\\,ai-addrconfig=0" \
                 >/dev/null 2>&1 &

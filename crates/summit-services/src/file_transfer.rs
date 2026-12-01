@@ -14,9 +14,11 @@
 //! - On metadata arrival the receiver pulls blocks it already holds from the
 //!   chunk cache (shared blocks, re-sends, metadata arriving after its data).
 
-use anyhow::{Context, Result};
+use crate::storage::{self, Reservation, StoragePolicy};
+use anyhow::{ensure, Context, Result};
 use bytes::Bytes;
 use std::collections::{HashMap, HashSet};
+use std::io::Read;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -32,6 +34,9 @@ use summit_core::wire;
 /// Maximum chunk payload size (before encryption overhead)
 pub const MAX_CHUNK_SIZE: usize = 32 * 1024; // 32KB
 
+/// Mobile transfer limit, in bytes.
+pub const MOBILE_MAX_FILE_SIZE: u64 = 16 * 1024 * 1024;
+
 /// File metadata — sent as the first chunk of a file transfer
 #[derive(serde::Serialize, serde::Deserialize, Clone)]
 pub struct FileMetadata {
@@ -42,8 +47,14 @@ pub struct FileMetadata {
 
 /// Chunk a file into multiple OutgoingChunks (metadata first).
 pub fn chunk_file(path: &std::path::Path) -> Result<Vec<OutgoingChunk>> {
-    let data =
-        std::fs::read(path).with_context(|| format!("failed to read file: {}", path.display()))?;
+    let file = std::fs::File::open(path)
+        .with_context(|| format!("failed to open file: {}", path.display()))?;
+    #[cfg(target_os = "android")]
+    let mut file = file.take(MOBILE_MAX_FILE_SIZE + 1);
+    #[cfg(not(target_os = "android"))]
+    let mut file = file;
+    let mut data = Vec::new();
+    file.read_to_end(&mut data)?;
 
     let filename = path
         .file_name()
@@ -56,6 +67,11 @@ pub fn chunk_file(path: &std::path::Path) -> Result<Vec<OutgoingChunk>> {
 
 /// Chunk in-memory file contents into OutgoingChunks (metadata first).
 pub fn chunk_bytes(filename: &str, data: &[u8]) -> Result<Vec<OutgoingChunk>> {
+    #[cfg(target_os = "android")]
+    ensure!(
+        data.len() as u64 <= MOBILE_MAX_FILE_SIZE,
+        "file exceeds mobile size limit"
+    );
     let mut chunks = Vec::new();
     let mut chunk_hashes = Vec::new();
 
@@ -103,6 +119,7 @@ pub struct FileReassembler {
     outgoing: Arc<Mutex<HashMap<[u8; 32], OutgoingTransfer>>>,
     /// Where to write completed files
     output_dir: PathBuf,
+    policy: StoragePolicy,
     /// Chunks we already hold (lets a new assembly start part-complete).
     cache: Option<ChunkCache>,
     /// For sending FILE_DONE.
@@ -110,6 +127,7 @@ pub struct FileReassembler {
 }
 
 struct FileAssembly {
+    _reservation: Reservation,
     metadata: FileMetadata,
     chunks_received: HashMap<[u8; 32], Bytes>,
     started_at: Instant,
@@ -165,12 +183,18 @@ const COMPLETED_MEMORY: Duration = Duration::from_secs(600);
 
 impl FileReassembler {
     pub fn new(output_dir: PathBuf) -> Self {
+        Self::with_policy(output_dir, StoragePolicy::default())
+    }
+
+    /// Use the same policy as the cache to enforce a combined budget.
+    pub fn with_policy(output_dir: PathBuf, policy: StoragePolicy) -> Self {
         std::fs::create_dir_all(&output_dir).ok();
         Self {
             active: Arc::new(Mutex::new(HashMap::new())),
             completed: Arc::new(Mutex::new(HashMap::new())),
             outgoing: Arc::new(Mutex::new(HashMap::new())),
             output_dir,
+            policy,
             cache: None,
             outbound: None,
         }
@@ -179,6 +203,7 @@ impl FileReassembler {
     /// Use the node's chunk cache to fill new assemblies with blocks we
     /// already hold.
     pub fn with_cache(mut self, cache: ChunkCache) -> Self {
+        self.policy = cache.policy();
         self.cache = Some(cache);
         self
     }
@@ -213,6 +238,8 @@ impl FileReassembler {
             }
         }
 
+        validate_metadata(&metadata)?;
+        self.policy.check_file(metadata.total_bytes)?;
         let mut metadata = metadata;
         metadata.filename = sanitize_filename(&metadata.filename);
 
@@ -222,8 +249,14 @@ impl FileReassembler {
             return Ok(None); // re-sent metadata for a transfer in progress
         }
 
+        std::fs::create_dir_all(&self.output_dir)?;
+        let reservation = self
+            .policy
+            .reserve(metadata.total_bytes, &self.output_dir)?;
+
         let now = Instant::now();
         let mut assembly = FileAssembly {
+            _reservation: reservation,
             metadata,
             chunks_received: HashMap::new(),
             started_at: now,
@@ -266,6 +299,10 @@ impl FileReassembler {
     /// Process a data chunk. A block can belong to several in-progress files;
     /// every one of them gets it. Returns the files that completed.
     pub async fn add_chunk(&self, content_hash: [u8; 32], data: Bytes) -> Result<Vec<PathBuf>> {
+        ensure!(
+            data.len() <= MAX_CHUNK_SIZE && summit_core::crypto::hash(&data) == content_hash,
+            "invalid file chunk"
+        );
         let mut active = self.active.lock().await;
         Self::cleanup_stale(&mut active);
         let mut done = Vec::new();
@@ -293,24 +330,42 @@ impl FileReassembler {
 
     /// Write a complete file, remember it, and confirm to the sender.
     async fn finish(&self, id: [u8; 32], assembly: &FileAssembly) -> Result<PathBuf> {
-        let mut file_data = Vec::with_capacity(assembly.metadata.total_bytes as usize);
+        let mut file_data = Vec::new();
         for hash in &assembly.metadata.chunk_hashes {
             let chunk = assembly
                 .chunks_received
                 .get(hash)
                 .context("assembly marked complete with a block missing")?;
+            ensure!(
+                summit_core::crypto::hash(chunk) == *hash,
+                "corrupt file chunk"
+            );
+            ensure!(
+                file_data.len().saturating_add(chunk.len()) as u64 <= assembly.metadata.total_bytes,
+                "file exceeds advertised size"
+            );
             file_data.extend_from_slice(chunk);
         }
 
-        let output_path = self.output_dir.join(&assembly.metadata.filename);
-        std::fs::write(&output_path, file_data)?;
-
-        // Never executable: this file came off the network.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&output_path, std::fs::Permissions::from_mode(0o644))?;
-        }
+        ensure!(
+            file_data.len() as u64 == assembly.metadata.total_bytes,
+            "file size mismatch"
+        );
+        self.policy
+            .check_available(assembly.metadata.total_bytes, &self.output_dir)?;
+        let output_path = storage::publish(
+            &self.output_dir,
+            &file_data,
+            |suffix| {
+                let name = if suffix == 0 {
+                    assembly.metadata.filename.clone()
+                } else {
+                    format!("{}-{}", assembly.metadata.filename, suffix)
+                };
+                self.output_dir.join(name)
+            },
+            true,
+        )?;
 
         tracing::info!(
             filename = %assembly.metadata.filename,
@@ -349,6 +404,7 @@ impl FileReassembler {
             completed: self.completed.clone(),
             outgoing: self.outgoing.clone(),
             output_dir: self.output_dir.clone(),
+            policy: self.policy.clone(),
             cache: self.cache.clone(),
             outbound: self.outbound.clone(),
         }
@@ -423,6 +479,13 @@ impl FileReassembler {
             assembly.nack_count = assembly.nack_count.saturating_add(1);
             assembly.missing_at_last_nack = missing_count;
         }
+    }
+
+    /// Release in-progress transfers when the node stops. The node lifecycle
+    /// owner must call this after stopping chunk delivery and recovery tasks.
+    pub async fn clear_in_progress(&self) {
+        self.active.lock().await.clear();
+        self.outgoing.lock().await.clear();
     }
 
     /// Remove an assembly permanently. Called when recovery is impossible.
@@ -578,6 +641,15 @@ impl ChunkService for FileReassembler {
 /// Sanitize a filename received from a peer: strip path components, reject
 /// traversal attacks. Prevents a malicious sender from writing outside the
 /// output directory via `../../.bashrc` or similar.
+fn validate_metadata(metadata: &FileMetadata) -> Result<()> {
+    let expected = metadata.total_bytes.div_ceil(MAX_CHUNK_SIZE as u64);
+    ensure!(
+        expected == metadata.chunk_hashes.len() as u64,
+        "invalid chunk count"
+    );
+    Ok(())
+}
+
 fn sanitize_filename(raw: &str) -> String {
     // Take only the final path component (handles both / and \ separators)
     let base = raw.rsplit(['/', '\\']).next().unwrap_or(raw);
@@ -593,6 +665,7 @@ fn sanitize_filename(raw: &str) -> String {
                 '_'
             }
         })
+        .take(180)
         .collect();
     if clean.is_empty() {
         "received_file".to_string()
@@ -617,6 +690,94 @@ mod tests {
         let meta: FileMetadata = serde_json::from_slice(&chunks[0].payload).unwrap();
         let data = chunks[1..].iter().map(|c| c.payload.clone()).collect();
         (meta_hash, meta, data)
+    }
+
+    // Limited (mobile) policies check free disk space, which is only
+    // implemented on unix; elsewhere they fail closed (see
+    // limited_policy_fails_closed_without_space_check).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn clear_in_progress_drops_active_assemblies_and_budget() {
+        let dir = temp_dir("clear-in-progress");
+        let policy = StoragePolicy::limited(1024, 1024);
+        let receiver = FileReassembler::with_policy(dir.join("out"), policy.clone());
+        let (_, metadata, _) = split(&chunk_bytes("x", b"abcde").unwrap());
+        receiver
+            .add_metadata([9; 32], metadata, [0; 32])
+            .await
+            .unwrap();
+        assert_eq!(receiver.in_progress().await.len(), 1);
+        // Budget is held by the in-progress assembly's reservation.
+        assert!(policy.reserve(1024, &dir).is_err());
+
+        receiver.clear_in_progress().await;
+
+        assert!(receiver.in_progress().await.is_empty());
+        // Dropping the assembly released its reservation.
+        assert!(policy.reserve(1024, &dir).is_ok());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // Limited (mobile) policies check free disk space, which is only
+    // implemented on unix; elsewhere they fail closed (see
+    // limited_policy_fails_closed_without_space_check).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cache_and_staging_share_budget_and_release_it() {
+        let dir = temp_dir("shared-budget");
+        let policy = StoragePolicy::limited(10, 8);
+        let cache = ChunkCache::with_policy(dir.join("cache"), policy.clone()).unwrap();
+        let receiver =
+            FileReassembler::with_policy(dir.join("out"), policy).with_cache(cache.clone());
+        let data = b"123456";
+        cache.put(&summit_core::crypto::hash(data), data).unwrap();
+        let (_, metadata, _) = split(&chunk_bytes("x", b"abcde").unwrap());
+        assert!(receiver
+            .add_metadata([1; 32], metadata.clone(), [0; 32])
+            .await
+            .is_err());
+        cache.clear();
+        receiver
+            .add_metadata([1; 32], metadata, [0; 32])
+            .await
+            .unwrap();
+        assert!(cache.put(&summit_core::crypto::hash(data), data).is_err());
+        receiver.abandon(&[1; 32]).await;
+        cache.put(&summit_core::crypto::hash(data), data).unwrap();
+        let (_, too_large, _) = split(&chunk_bytes("x", b"123456789").unwrap());
+        assert!(receiver
+            .add_metadata([2; 32], too_large, [0; 32])
+            .await
+            .is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn rejects_corruption_and_preserves_existing_file() {
+        let dir = temp_dir("safety");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("safe.txt"), b"original").unwrap();
+        let receiver = FileReassembler::new(dir.clone());
+        let (id, metadata, blocks) = split(&chunk_bytes("../../safe.txt", b"new").unwrap());
+        receiver.add_metadata(id, metadata, [1; 32]).await.unwrap();
+        let hash = summit_core::crypto::hash(&blocks[0]);
+        assert!(receiver
+            .add_chunk(hash, Bytes::from_static(b"bad"))
+            .await
+            .is_err());
+        let paths = receiver.add_chunk(hash, blocks[0].clone()).await.unwrap();
+        assert_eq!(std::fs::read(dir.join("safe.txt")).unwrap(), b"original");
+        assert_eq!(std::fs::read(&paths[0]).unwrap(), b"new");
+        let invalid = FileMetadata {
+            filename: "x".into(),
+            total_bytes: 1,
+            chunk_hashes: vec![],
+        };
+        assert!(receiver
+            .add_metadata([7; 32], invalid, [1; 32])
+            .await
+            .is_err());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

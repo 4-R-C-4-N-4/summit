@@ -1,0 +1,173 @@
+name: Android APK
+
+on:
+  pull_request:
+  push:
+    branches: [main, develop]
+    tags: ['android-v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  RUSTUP_TOOLCHAIN: 1.99.1
+  ANDROID_NDK_VERSION: 28.2.13676358
+
+jobs:
+  debug:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      # Caches Gradle dependencies; uncached runs hit Maven Central 429s.
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Install pinned Android and Rust tools
+        run: |
+          test -x android/gradlew || { echo 'Missing Android Gradle project; see scripts/android-ci/README.md'; exit 1; }
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-37.0' 'build-tools;36.0.0' "ndk;$ANDROID_NDK_VERSION"
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target aarch64-linux-android
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$ANDROID_NDK_VERSION" >> "$GITHUB_ENV"
+      - name: Run JVM tests
+        working-directory: android
+        run: |
+          rm -rf app/build/test-results/testDebugUnitTest
+          ./gradlew :app:testDebugUnitTest
+          ../scripts/android-ci/check-instrumentation.py app/build/test-results/testDebugUnitTest
+      - name: Build debug APK
+        working-directory: android
+        run: ./gradlew :app:assembleDebug
+      - name: Check APK packaging
+        run: scripts/android-ci/check-apk.sh android/app/build/outputs/apk/debug/app-debug.apk debug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: summit-android-debug
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+
+  instrumentation:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      # Caches Gradle dependencies; uncached runs hit Maven Central 429s.
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Install pinned Android and Rust tools
+        run: |
+          test -x android/gradlew || { echo 'Missing Android Gradle project; see scripts/android-ci/README.md'; exit 1; }
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-37.0' 'build-tools;36.0.0' "ndk;$ANDROID_NDK_VERSION"
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target aarch64-linux-android
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$ANDROID_NDK_VERSION" >> "$GITHUB_ENV"
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Run connected instrumentation with arm64 translation
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          target: google_apis
+          arch: x86_64
+          disable-animations: true
+          script: adb shell getprop ro.product.cpu.abilist | grep -q arm64-v8a && cd android && rm -rf app/build/outputs/androidTest-results/connected && ./gradlew :app:connectedDebugAndroidTest && ../scripts/android-ci/check-instrumentation.py app/build/outputs/androidTest-results/connected
+      - name: Upload instrumentation results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-instrumentation-results
+          path: android/app/build/outputs/androidTest-results/connected/
+          if-no-files-found: warn
+
+  release:
+    if: github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref_name, 'android-v')
+    needs: [debug, instrumentation]
+    runs-on: ubuntu-24.04
+    environment: android-release
+    steps:
+      - name: Validate release tag
+        run: |
+          [[ "$GITHUB_REF_NAME" =~ ^android-v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || { echo 'Expected android-vMAJOR.MINOR.PATCH'; exit 1; }
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      # Caches Gradle dependencies; uncached runs hit Maven Central 429s.
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Install pinned Android and Rust tools
+        run: |
+          test -x android/gradlew || { echo 'Missing Android Gradle project; see scripts/android-ci/README.md'; exit 1; }
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-37.0' 'build-tools;36.0.0' "ndk;$ANDROID_NDK_VERSION"
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target aarch64-linux-android
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$ANDROID_NDK_VERSION" >> "$GITHUB_ENV"
+      - name: Build unsigned release APK
+        working-directory: android
+        run: ./gradlew :app:assembleRelease
+      - name: Check unsigned release packaging
+        run: |
+          apk=android/app/build/outputs/apk/release/app-release-unsigned.apk
+          scripts/android-ci/check-apk.sh "$apk" release
+          if "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify "$apk" >/dev/null 2>&1; then
+            echo 'Release APK must be unsigned before CI signing'; exit 1
+          fi
+      - name: Sign and verify
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          : "${ANDROID_KEYSTORE_BASE64:?Missing keystore}" "${ANDROID_KEYSTORE_PASSWORD:?Missing store password}" "${ANDROID_KEY_ALIAS:?Missing alias}" "${ANDROID_KEY_PASSWORD:?Missing key password}"
+          umask 077
+          keyfile=$(mktemp "$RUNNER_TEMP/android-key.XXXXXX")
+          trap 'rm -f "$keyfile"' EXIT
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$keyfile"
+          mkdir -p android-artifact
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" sign --ks "$keyfile" --ks-key-alias "$ANDROID_KEY_ALIAS" --ks-pass env:ANDROID_KEYSTORE_PASSWORD --key-pass env:ANDROID_KEY_PASSWORD --out android-artifact/summit-android-arm64.apk android/app/build/outputs/apk/release/app-release-unsigned.apk
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose --print-certs android-artifact/summit-android-arm64.apk > android-artifact/signing-certificate.txt
+          scripts/android-ci/check-apk.sh android-artifact/summit-android-arm64.apk release
+          (cd android-artifact && sha256sum summit-android-arm64.apk > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: summit-android-release
+          path: android-artifact/
+          if-no-files-found: error
+
+  publish:
+    needs: release
+    if: github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref_name, 'android-v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: summit-android-release
+          path: android-artifact
+      - name: Verify artifact checksum and publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          cd android-artifact
+          sha256sum --check SHA256SUMS
+          test -s signing-certificate.txt
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" --notes 'Signed Android APK, SHA-256 checksum, and signing certificate fingerprint.' summit-android-arm64.apk SHA256SUMS signing-certificate.txt

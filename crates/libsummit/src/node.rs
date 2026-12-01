@@ -33,15 +33,35 @@ use crate::{chunk, delivery, net, session};
 
 /// Everything needed to start a node. Paths are explicit so a host app (which
 /// may have no `$HOME`) decides where state lives.
-#[derive(Debug, Clone)]
 pub struct NodeOptions {
     /// Interface name (`eth0`, `wlan0`) or numeric index.
     pub interface: String,
+    /// Require the selected interface to still have this index.
+    pub expected_interface_index: Option<u32>,
     pub config: SummitConfig,
     /// Content-addressed chunk cache directory.
     pub cache_root: PathBuf,
     /// Persisted trust decisions.
     pub trust_path: PathBuf,
+    /// Mobile mode supplies an already-bound loopback listener and a fresh secret.
+    pub mobile_api: Option<MobileApi>,
+}
+
+pub struct MobileApi {
+    pub listener: tokio::net::TcpListener,
+    pub token: summit_api::MobileToken,
+}
+
+pub use summit_api::MobileControl;
+
+impl MobileApi {
+    /// Reserve the loopback port and generate a secret for this generation.
+    /// Hand the bearer value only to the trusted native client.
+    pub async fn bind() -> Result<Self> {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+        let token = summit_api::MobileToken::generate()?;
+        Ok(Self { listener, token })
+    }
 }
 
 impl NodeOptions {
@@ -53,9 +73,11 @@ impl NodeOptions {
             .unwrap_or_else(|_| data_dir().join("cache"));
         Self {
             interface: interface.into(),
+            expected_interface_index: None,
             config,
             cache_root,
             trust_path: data_dir().join("trust.json"),
+            mobile_api: None,
         }
     }
 }
@@ -77,11 +99,14 @@ pub struct Node {
     local_addr: Ipv6Addr,
     interface_index: u32,
     api_port: u16,
+    mobile_control: Option<MobileControl>,
     shutdown_tx: broadcast::Sender<()>,
+    shutdown_rx: broadcast::Receiver<()>,
     /// Tasks whose exit means the node is broken.
     critical: JoinSet<(&'static str, String)>,
     /// Supporting tasks that run until the node stops.
     background: JoinSet<()>,
+    reassembler: Arc<FileReassembler>,
 }
 
 impl Node {
@@ -92,14 +117,38 @@ impl Node {
     pub async fn start(opts: NodeOptions) -> Result<Self> {
         let NodeOptions {
             interface,
-            config,
+            expected_interface_index,
+            mut config,
             cache_root,
             trust_path,
+            mobile_api,
         } = opts;
+        if let Some(ref mobile) = mobile_api {
+            summit_api::validate_mobile_listener(&mobile.listener)?;
+            config.services.compute = false;
+            config.trust.auto_trust = false;
+            anyhow::ensure!(
+                cache_root.is_absolute()
+                    && trust_path.is_absolute()
+                    && config.identity.keypair_path.is_absolute()
+                    && config
+                        .services
+                        .file_transfer_settings
+                        .storage_path
+                        .is_absolute(),
+                "mobile paths must be absolute"
+            );
+        }
 
         tracing::info!(interface, "summit node starting");
 
         let interface_index = net::if_index(&interface)?;
+        if let Some(expected) = expected_interface_index {
+            anyhow::ensure!(
+                expected != 0 && interface_index == expected,
+                "interface index mismatch"
+            );
+        }
         let local_link_addr = wait_for_link_local(interface_index).await?;
         tracing::info!(addr = %local_link_addr, "local link-local address");
 
@@ -120,7 +169,12 @@ impl Node {
         let message_store = MessageStore::new();
         let compute_store = ComputeStore::new();
 
-        let cache = ChunkCache::new(&cache_root)?;
+        let storage_policy = if mobile_api.is_some() {
+            summit_services::StoragePolicy::mobile()
+        } else {
+            summit_services::StoragePolicy::default()
+        };
+        let cache = ChunkCache::with_policy(&cache_root, storage_policy.clone())?;
         tracing::info!(root = %cache_root.display(), "chunk cache initialized");
 
         let trust_registry = TrustRegistry::with_persistence(trust_path);
@@ -137,7 +191,7 @@ impl Node {
         let file_transfer_path = config.services.file_transfer_settings.storage_path.clone();
         tracing::info!(path = %file_transfer_path.display(), "file transfer storage path");
         let reassembler = Arc::new(
-            FileReassembler::new(file_transfer_path.clone())
+            FileReassembler::with_policy(file_transfer_path.clone(), storage_policy)
                 .with_cache(cache.clone())
                 .with_outbound(chunk_tx.clone()),
         );
@@ -317,7 +371,15 @@ impl Node {
         let (replay_tx, mut replay_rx) =
             mpsc::unbounded_channel::<([u8; 32], summit_services::BufferedChunk)>();
 
-        let api_port = config.network.api_port;
+        let (api_listener, api_token) = match mobile_api {
+            Some(mobile) => (mobile.listener, Some(mobile.token)),
+            None => (
+                tokio::net::TcpListener::bind(("127.0.0.1", config.network.api_port)).await?,
+                None,
+            ),
+        };
+        let api_port = api_listener.local_addr()?.port();
+        let mut mobile_control = None;
         {
             let state = summit_api::ApiState {
                 sessions: sessions.clone(),
@@ -335,11 +397,14 @@ impl Node {
                 replay_tx,
                 shutdown_tx: shutdown_tx.clone(),
             };
-            background.spawn(async move {
-                if let Err(e) = summit_api::serve(state, api_port).await {
-                    tracing::error!(error = %e, "status server failed");
-                }
-            });
+            if let Some(ref token) = api_token {
+                mobile_control = Some(MobileControl::new(state.clone(), token.clone()));
+            }
+            spawn_critical(
+                &mut critical,
+                "API server",
+                summit_api::serve_listener(state, api_listener, api_token),
+            );
         }
 
         // Replay task: dispatches buffered chunks from newly-trusted peers
@@ -381,9 +446,12 @@ impl Node {
             local_addr: local_link_addr,
             interface_index,
             api_port,
+            mobile_control,
+            shutdown_rx: shutdown_tx.subscribe(),
             shutdown_tx,
             critical,
             background,
+            reassembler,
         })
     }
 
@@ -408,11 +476,19 @@ impl Node {
         ShutdownHandle(self.shutdown_tx.clone())
     }
 
+    /// In-process control channel for mobile hosts (set only when the node
+    /// was started with `mobile_api`). Clone it out before calling [`run`]
+    /// so the trusted (native/JNI) caller can dispatch typed operations
+    /// without a loopback bearer token ever leaving this process.
+    pub fn mobile_control(&self) -> Option<MobileControl> {
+        self.mobile_control.clone()
+    }
+
     /// Run until shutdown is requested (handle, `/api/daemon/shutdown`) or a
     /// critical task dies. Then abort everything and wait for it, so all
     /// sockets are closed when this returns.
     pub async fn run(mut self) -> Result<()> {
-        let mut shutdown_rx = self.shutdown_tx.subscribe();
+        let mut shutdown_rx = self.shutdown_rx;
         let outcome = tokio::select! {
             biased;
             _ = shutdown_rx.recv() => {
@@ -437,8 +513,15 @@ impl Node {
         };
         // Let tasks that watch the shutdown channel see it, then reap all.
         let _ = self.shutdown_tx.send(());
+        // Close the mobile control channel before the API task is joined so
+        // in-flight in-process calls finish (or error cleanly) rather than
+        // being dropped mid-dispatch by the task abort below.
+        if let Some(control) = self.mobile_control.take() {
+            control.close().await;
+        }
         self.critical.shutdown().await;
         self.background.shutdown().await;
+        self.reassembler.clear_in_progress().await;
         outcome
     }
 }

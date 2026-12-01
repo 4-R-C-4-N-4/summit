@@ -119,6 +119,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android
+      # rust-toolchain.toml pins the toolchain, so add the target to that one.
+      - name: Add Android target to the pinned toolchain
+        run: rustup target add aarch64-linux-android
       - name: Cross-compile with the runner's NDK
         run: ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME" scripts/build-android.sh
 

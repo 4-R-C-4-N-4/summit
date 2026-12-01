@@ -6,6 +6,7 @@ members = [
     "crates/summit-services",
     "crates/summit-api",
     "crates/libsummit",
+    "crates/summit-jni",
     "crates/summit-ctl",
     "tests/integration",
 ]

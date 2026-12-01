@@ -1,3 +1,5 @@
+import { createMobileApi, createMobileCall } from './mobile';
+
 const API_PORT = window.electron?.apiPort || 9001;
 const API_BASE = `http://127.0.0.1:${API_PORT}/api`;
 
@@ -33,7 +35,7 @@ const post = (path, body) => request(path, {
 });
 const del = (path) => request(path, { method: 'DELETE' });
 
-export const api = {
+const desktopApi = {
   // Status
   getStatus: () => get('/status'),
 
@@ -78,3 +80,10 @@ export const api = {
   getComputeTasksForPeer: (peer) => get(`/compute/tasks/${peer}`),
   submitComputeTask: (peer, payload) => post('/compute/submit', { to: peer, payload }),
 };
+
+// The native listener is installed only for the bundled synthetic origin.
+const mobileOrigin = window.location.origin === 'https://summit.invalid';
+const mobileCall = window.summitMobile
+  ? createMobileCall(window.summitMobile)
+  : () => Promise.reject(new Error('Mobile bridge unavailable'));
+export const api = mobileOrigin ? createMobileApi(mobileCall) : desktopApi;

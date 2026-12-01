@@ -15,3 +15,7 @@ bytes           = { workspace = true }
 hex             = { workspace = true }
 tracing         = { workspace = true }
 anyhow          = { workspace = true }
+thiserror       = { workspace = true }
+tower           = { version = "0.5", features = ["util"] }
+
+getrandom = "0.2"
