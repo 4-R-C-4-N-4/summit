@@ -25,6 +25,8 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
+      # Caches Gradle dependencies; uncached runs hit Maven Central 429s.
+      - uses: gradle/actions/setup-gradle@v4
       - name: Install pinned Android and Rust tools
         run: |
           test -x android/gradlew || { echo 'Missing Android Gradle project; see scripts/android-ci/README.md'; exit 1; }
@@ -59,6 +61,8 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
+      # Caches Gradle dependencies; uncached runs hit Maven Central 429s.
+      - uses: gradle/actions/setup-gradle@v4
       - name: Install pinned Android and Rust tools
         run: |
           test -x android/gradlew || { echo 'Missing Android Gradle project; see scripts/android-ci/README.md'; exit 1; }
@@ -103,6 +107,8 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
+      # Caches Gradle dependencies; uncached runs hit Maven Central 429s.
+      - uses: gradle/actions/setup-gradle@v4
       - name: Install pinned Android and Rust tools
         run: |
           test -x android/gradlew || { echo 'Missing Android Gradle project; see scripts/android-ci/README.md'; exit 1; }

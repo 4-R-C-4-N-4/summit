@@ -261,7 +261,11 @@ mod tests {
                 |f, _| {
                     f.write_all(b"d")?;
                     Err(if enospc {
-                        std::io::Error::from_raw_os_error(libc::ENOSPC)
+                        #[cfg(unix)]
+                        let full = std::io::Error::from_raw_os_error(libc::ENOSPC);
+                        #[cfg(not(unix))]
+                        let full = std::io::Error::from(std::io::ErrorKind::StorageFull);
+                        full
                     } else {
                         std::io::Error::new(std::io::ErrorKind::WriteZero, "short write")
                     })
