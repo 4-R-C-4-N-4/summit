@@ -20,8 +20,8 @@ export function DaemonProvider({ children }) {
 
   const poll = useCallback(async () => {
     try {
-      const [status, peers, trust, files, cache, schemas, services, computeTasks] = await Promise.all([
-        api.getStatus().catch(() => EMPTY.status),
+      const status = await api.getStatus();
+      const [peers, trust, files, cache, schemas, services, computeTasks] = await Promise.all([
         api.getPeers().catch(() => ({ peers: [] })),
         api.getTrust().catch(() => ({ rules: [] })),
         api.getFiles().catch(() => EMPTY.files),

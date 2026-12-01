@@ -21,7 +21,7 @@ export default function Sidebar() {
         </svg>
       </div>
 
-      {NAV_ITEMS.map(item => {
+      {NAV_ITEMS.filter(item => window.location.origin !== 'https://summit.invalid' || !['compute', 'system'].includes(item.id)).map(item => {
         const active = activeView === item.id;
         const Icon = item.icon;
         return (

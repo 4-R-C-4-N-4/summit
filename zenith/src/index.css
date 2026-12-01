@@ -1,4 +1,6 @@
 @import "tailwindcss";
+@import "@fontsource/space-mono/latin-400.css";
+@import "@fontsource/space-mono/latin-700.css";
 
 @theme {
   --color-summit-bg: #06080c;
