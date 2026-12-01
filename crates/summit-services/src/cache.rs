@@ -6,18 +6,20 @@
 //! This is the same layout Git uses for objects. Files are immutable —
 //! if the hash exists, the content is correct. No TTLs, no invalidation.
 
+use crate::storage::{self, Reservation, StoragePolicy};
 use std::fs;
-use std::io::Write;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use bytes::Bytes;
-use memmap2::Mmap;
+use std::sync::{Arc, Mutex};
 
 /// Content-addressed chunk cache.
 #[derive(Clone)]
 pub struct ChunkCache {
     root: PathBuf,
+    lock: Arc<Mutex<Vec<Reservation>>>,
+    policy: StoragePolicy,
 }
 
 impl ChunkCache {
@@ -26,10 +28,26 @@ impl ChunkCache {
     /// For production: /var/cache/summit/chunks
     /// For testing: /tmp/summit-cache-{pid}
     pub fn new(root: impl Into<PathBuf>) -> Result<Self> {
+        Self::with_policy(root, StoragePolicy::default())
+    }
+
+    /// Open a cache using a budget shared with its file reassembler.
+    pub fn with_policy(root: impl Into<PathBuf>, policy: StoragePolicy) -> Result<Self> {
         let root = root.into();
         fs::create_dir_all(&root)
             .with_context(|| format!("failed to create cache root: {}", root.display()))?;
-        Ok(Self { root })
+        let cache = Self {
+            root,
+            lock: Arc::new(Mutex::new(Vec::new())),
+            policy,
+        };
+        let reservation = cache.policy.reserve(cache.size(), &cache.root)?;
+        cache
+            .lock
+            .lock()
+            .map_err(|_| anyhow::anyhow!("cache lock poisoned"))?
+            .push(reservation);
+        Ok(cache)
     }
 
     /// Check if a chunk exists in the cache.
@@ -39,66 +57,60 @@ impl ChunkCache {
 
     /// Retrieve a chunk from the cache.
     ///
-    /// Returns None if not present. The returned Bytes is backed by mmap,
-    /// so reads are zero-copy and page faults bring data from disk on demand.
+    /// Returns None if not present; verifies the content hash before returning.
     pub fn get(&self, hash: &[u8; 32]) -> Result<Option<Bytes>> {
         let path = self.chunk_path(hash);
         if !path.exists() {
             return Ok(None);
         }
 
-        let file = fs::File::open(&path)
-            .with_context(|| format!("failed to open chunk: {}", path.display()))?;
-
-        // Safety: file is opened read-only and we don't mutate the mmap
-        let mmap = unsafe {
-            Mmap::map(&file).with_context(|| format!("failed to mmap chunk: {}", path.display()))?
-        };
-
-        // Copy mmap into Bytes — this is still zero-copy in the sense that
-        // Bytes::copy_from_slice is cheap for small sizes, and large mmaps
-        // benefit from kernel page cache. For true zero-copy we'd need to
-        // return the Mmap directly, but Bytes is more convenient.
-        Ok(Some(Bytes::copy_from_slice(&mmap)))
+        let data =
+            fs::read(&path).with_context(|| format!("failed to read chunk: {}", path.display()))?;
+        anyhow::ensure!(
+            summit_core::crypto::hash(&data) == *hash,
+            "corrupt cached chunk"
+        );
+        Ok(Some(Bytes::from(data)))
     }
 
     /// Store a chunk in the cache.
     ///
-    /// Writes are atomic: write to temp file, then rename. If the chunk
-    /// already exists, this is a no-op (immutability = idempotence).
+    /// Writes are published atomically without replacing an existing chunk.
     pub fn put(&self, hash: &[u8; 32], data: &[u8]) -> Result<()> {
+        anyhow::ensure!(
+            summit_core::crypto::hash(data) == *hash,
+            "chunk hash mismatch"
+        );
+        let mut guard = self
+            .lock
+            .lock()
+            .map_err(|_| anyhow::anyhow!("cache lock poisoned"))?;
         let path = self.chunk_path(hash);
-
-        // Already exists? Nothing to do.
         if path.exists() {
+            anyhow::ensure!(self.get(hash)?.is_some(), "cached chunk disappeared");
             return Ok(());
         }
-
-        // Ensure directory exists
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("failed to create cache dir: {}", parent.display()))?;
+        let reservation = self.policy.reserve(data.len() as u64, &self.root)?;
+        let parent = path.parent().context("cache path has no parent")?;
+        match storage::publish(parent, data, |_| path.clone(), false) {
+            Ok(_) => {
+                guard.push(reservation);
+                Ok(())
+            }
+            Err(e)
+                if e.downcast_ref::<std::io::Error>()
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::AlreadyExists) =>
+            {
+                anyhow::ensure!(self.get(hash)?.is_some(), "cached chunk disappeared");
+                Ok(())
+            }
+            Err(e) => Err(e),
         }
+    }
 
-        // Atomic write: tmp file → rename
-        let tmp_path = path.with_extension("tmp");
-        {
-            let mut file = fs::File::create(&tmp_path)
-                .with_context(|| format!("failed to create temp file: {}", tmp_path.display()))?;
-            file.write_all(data).context("failed to write chunk data")?;
-            file.sync_all().context("failed to sync chunk to disk")?;
-        }
-
-        fs::rename(&tmp_path, &path).with_context(|| {
-            format!(
-                "failed to rename {} to {}",
-                tmp_path.display(),
-                path.display()
-            )
-        })?;
-
-        tracing::trace!(hash = hex::encode(hash), "chunk cached");
-        Ok(())
+    /// The storage policy this cache enforces (shared with its reassembler).
+    pub fn policy(&self) -> StoragePolicy {
+        self.policy.clone()
     }
 
     /// Get the filesystem path for a chunk.
@@ -139,10 +151,28 @@ impl ChunkCache {
     }
 
     pub fn clear(&self) {
-        if let Ok(entries) = std::fs::read_dir(&self.root) {
-            for entry in entries.flatten() {
-                let _ = std::fs::remove_dir_all(entry.path());
+        let Ok(mut guard) = self.lock.lock() else {
+            return;
+        };
+        let mut removed = true;
+        match std::fs::read_dir(&self.root) {
+            Ok(entries) => {
+                for entry in entries {
+                    match entry {
+                        Ok(entry) => {
+                            if std::fs::remove_dir_all(entry.path()).is_err() {
+                                removed = false;
+                            }
+                        }
+                        Err(_) => removed = false,
+                    }
+                }
             }
+            Err(_) => removed = false,
+        }
+        // Keep the conservative charge if removal was incomplete.
+        if removed {
+            guard.clear();
         }
     }
 }
@@ -160,6 +190,24 @@ mod tests {
             std::env::temp_dir().join(format!("summit-cache-test-{}-{}", std::process::id(), id));
         let _ = std::fs::remove_dir_all(&dir);
         ChunkCache::new(&dir).unwrap()
+    }
+
+    #[test]
+    fn concurrent_writes_and_corruption() {
+        let cache = temp_cache();
+        let data = b"concurrent";
+        let hash = summit_core::crypto::hash(data);
+        std::thread::scope(|scope| {
+            for _ in 0..16 {
+                let cache = cache.clone();
+                scope.spawn(move || cache.put(&hash, data).unwrap());
+            }
+        });
+        assert_eq!(cache.count(), 1);
+        assert!(cache.put(&hash, b"wrong").is_err());
+        std::fs::write(cache.chunk_path(&hash), b"corrupt").unwrap();
+        assert!(cache.get(&hash).is_err());
+        cache.clear();
     }
 
     #[test]

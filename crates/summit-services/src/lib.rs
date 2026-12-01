@@ -13,6 +13,7 @@ pub mod schema;
 pub mod send_target;
 pub mod service;
 pub mod session;
+pub mod storage;
 pub mod trust;
 
 pub use cache::ChunkCache;
@@ -22,6 +23,7 @@ pub use compute_store::{ComputeStore, ComputeTask};
 pub use compute_types::{ComputeEnvelope, TaskAck, TaskResult, TaskStatus, TaskSubmit};
 pub use file_transfer::{
     chunk_bytes, chunk_file, FileMetadata, FileReassembler, StalledAssembly, MAX_CHUNK_SIZE,
+    MOBILE_MAX_FILE_SIZE,
 };
 pub use message_store::MessageStore;
 pub use messaging_service::{messaging_schema_id, msg_types, MessageEnvelope, MessagingService};
@@ -31,4 +33,5 @@ pub use schema::KnownSchema;
 pub use send_target::SendTarget;
 pub use service::ChunkService;
 pub use session::{new_session_table, ActiveSession, ServiceOnSession, SessionMeta, SessionTable};
+pub use storage::StoragePolicy;
 pub use trust::{BufferedChunk, TrustLevel, TrustRegistry, UntrustedBuffer};
