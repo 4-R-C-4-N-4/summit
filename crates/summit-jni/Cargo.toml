@@ -1,0 +1,16 @@
+[package]
+name = "summit-jni"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "summit_jni"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+libsummit = { path = "../libsummit" }
+summit-api = { path = "../summit-api" }
+summit-core = { path = "../summit-core" }
+tokio = { workspace = true }
+serde_json = { workspace = true }
+anyhow = { workspace = true }
