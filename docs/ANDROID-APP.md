@@ -1,12 +1,12 @@
 # An installable Summit node for Android
 
-Status: proposed v1 design. No APK is produced by the current build. For a developer trial today, use the [USB and Wi-Fi smoke tests](ANDROID.md). They install shell binaries via adb; they do not exercise app permissions or lifecycle.
+Status: v1 design; a developer debug APK now builds from `android/` (see `android/README.md`), and has been exercised on one phone (`ANDROID-PROGRESS.md`). For the shell-binary smoke tests, see [USB and Wi-Fi smoke tests](ANDROID.md); they do not exercise app permissions or lifecycle. Remaining UI, file and Direct mode work: [ANDROID-APP-WORKPLAN.md](ANDROID-APP-WORKPLAN.md).
 
 ## What a phone owner gets
 
 Install a signed arm64 APK, open Summit, join the same Wi-Fi link as a desktop or another phone, and tap **Start sharing**. No account, Internet access, root, adb or companion desktop service is required on the phone. Show the selected link, local public key and discovered peers. Distinguish a discovered name from a handshake-confirmed identity: compare full keys out of band before trusting a peer. Never auto-trust. Let the user block a peer, exchange directed text and files with trusted peers, and stop sharing from either the app or its notification. Show queued versus received files accurately; do not imply text was read or promise history survives process death.
 
-First release: Android 8/API 26 or later on arm64, existing Summit wire protocol, IPv6 link-local Wi-Fi. No routed discovery, cellular relay, Wi-Fi Direct group creation, iOS, boot autostart, remote compute or Play Store release. A network that isolates clients is not a supported link; say so rather than showing an endless spinner.
+First release: Android 8/API 26 or later on arm64, existing Summit wire protocol, IPv6 link-local Wi-Fi. No routed discovery, cellular relay, Wi-Fi Direct group creation, iOS, boot autostart, remote compute or Play Store release. A network that isolates clients is not a supported link; say so rather than showing an endless spinner. Proposed amendment (not yet accepted): a one-link-at-a-time "Direct mode" in which the phone hosts a Wi-Fi Direct group, so no router is needed. The prototype passed over Wi-Fi Direct with the shell build; the design is in the work plan.
 
 ## Runtime and ownership
 
