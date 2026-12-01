@@ -39,6 +39,7 @@ SCREEN_OFF=0
 TARGET="${ANDROID_TARGET:-aarch64-linux-android}"
 HOST_API=19001
 FWD_API=19101
+PHONE_API=19002
 STAGE_TIMEOUT=30
 
 while [[ $# -gt 0 ]]; do
@@ -52,13 +53,18 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+[[ "$SCREEN_OFF" =~ ^[0-9]+$ && "$STAGE_TIMEOUT" =~ ^[1-9][0-9]*$ ]] || { echo "invalid duration or timeout" >&2; exit 2; }
+
 ADB="${ADB:-$(command -v adb || echo "$HOME/Android/platform-tools/adb")}"
 [[ -x "$ADB" ]] || { echo "adb not found (set ADB=)" >&2; exit 2; }
 [[ -n "$HOST_IFACE" ]] || HOST_IFACE="$(ip route show default | awk '{print $5; exit}')"
 
 # Overridable so the script can be dry-run against a fake adb (see
 # scripts/android-smoke-dryrun.sh); defaults are the real-phone values.
-PHONE_DIR="${PHONE_DIR:-/data/local/tmp/summit}"
+PHONE_BASE="${PHONE_DIR:-/data/local/tmp/summit-smoke}"
+PHONE_DIR=""
+PHONE_PID=""
+FORWARDED=0
 PHONE_BIN_DIR="${PHONE_BIN_DIR:-${CARGO_TARGET_DIR:-target}/$TARGET/release}"
 HOST_BIN_DIR="${HOST_BIN_DIR:-${CARGO_TARGET_DIR:-target}/debug}"
 OUT="$(mktemp -d "${TMPDIR:-/tmp}/summit-smoke.XXXXXX")"
@@ -66,18 +72,23 @@ HOST_HOME="$OUT/host-home"
 mkdir -p "$HOST_HOME"
 HOST_PID=""
 declare -A RESULT
-# Bracket trick: the pattern must not match the `sh -c "pkill …"` that runs it,
-# or pkill kills its own shell.
-PHONE_DAEMON_PAT="$PHONE_DIR/[s]ummitd"
 
 log() { printf '%s\n' "$*" | tee -a "$OUT/smoke.log"; }
 
 cleanup() {
     [[ -n "$HOST_PID" ]] && kill "$HOST_PID" 2>/dev/null
-    "$ADB" shell "pkill -f '$PHONE_DAEMON_PAT'" >/dev/null 2>&1
+    [[ "$PHONE_PID" =~ ^[0-9]+$ ]] && "$ADB" shell "kill $PHONE_PID" >/dev/null 2>&1
+    # setsid may fork, so $! is not always the daemon. Kill every summitd
+    # whose binary lives in this run's directory, then report survivors.
+    if [[ -n "$PHONE_DIR" ]]; then
+        "$ADB" shell "for p in \$(pidof summitd); do case \"\$(readlink /proc/\$p/exe)\" in $PHONE_DIR/*) kill \$p;; esac; done" >/dev/null 2>&1
+        sleep 1
+        left="$("$ADB" shell "for p in \$(pidof summitd); do case \"\$(readlink /proc/\$p/exe)\" in $PHONE_DIR/*) echo \$p;; esac; done" | tr -d '\r' | xargs)"
+        [[ -z "$left" ]] || log "WARN  phone test daemon still running after cleanup: pid $left"
+    fi
     "$ADB" shell input keyevent KEYCODE_WAKEUP >/dev/null 2>&1
-    "$ADB" pull "$PHONE_DIR/summitd.log" "$OUT/phone-summitd.log" >/dev/null 2>&1
-    "$ADB" forward --remove "tcp:$FWD_API" >/dev/null 2>&1
+    [[ -n "$PHONE_DIR" ]] && "$ADB" pull "$PHONE_DIR/summitd.log" "$OUT/phone-summitd.log" >/dev/null 2>&1
+    ((FORWARDED)) && "$ADB" forward --remove "tcp:$FWD_API" >/dev/null 2>&1
     log ""
     log "logs: $OUT"
 }
@@ -123,13 +134,16 @@ bin="$PHONE_BIN_DIR"
 [[ -x "$HOST_BIN_DIR/summitd" ]] || { log "missing $HOST_BIN_DIR/summitd — run cargo build"; exit 2; }
 # Preflight: the phone's toybox must have what the stages use. Missing tools
 # should fail here with their names, not later as a fake "network" failure.
-missing="$("$ADB" shell 'for t in ip pkill nohup sha256sum; do command -v $t >/dev/null 2>&1 || echo $t; done' | tr -d '\r' | xargs)"
+missing="$("$ADB" shell 'for t in ip nohup sha256sum mktemp; do command -v $t >/dev/null 2>&1 || echo $t; done' | tr -d '\r' | xargs)"
 [[ -z "$missing" ]] || { log "phone is missing shell tools: $missing"; exit 2; }
 # setsid is optional (absent from early toybox builds); nohup alone is enough
 # for the daemon to survive the adb session in practice.
 SETSID="$("$ADB" shell 'command -v setsid >/dev/null 2>&1 && echo setsid' | tr -d '\r')"
 
-"$ADB" shell "mkdir -p $PHONE_DIR; pkill -f '$PHONE_DAEMON_PAT'" >/dev/null 2>&1
+[[ "$PHONE_BASE" =~ ^/[a-zA-Z0-9_./-]+$ && "$PHONE_BASE" != *..* ]] || { log "invalid PHONE_DIR base"; exit 2; }
+"$ADB" shell "mkdir -p $PHONE_BASE" || exit 2
+PHONE_DIR="$("$ADB" shell "mktemp -d $PHONE_BASE/run.XXXXXX" | tr -d '\r')"
+[[ "$PHONE_DIR" == "$PHONE_BASE"/run.* ]] || { log "could not create phone test directory"; exit 2; }
 "$ADB" push "$bin/summitd" "$bin/summit-ctl" "$PHONE_DIR/" >/dev/null || exit 2
 "$ADB" shell "chmod 755 $PHONE_DIR/summitd $PHONE_DIR/summit-ctl"
 
@@ -137,11 +151,13 @@ log "phone link-local:"
 "$ADB" shell "ip -6 addr show dev $PHONE_IFACE scope link" | tee -a "$OUT/smoke.log"
 
 # Phone daemon. (setsid+)nohup so it outlives the adb shell session.
-"$ADB" shell "cd $PHONE_DIR && rm -rf home && mkdir -p home/received && \
-    HOME=$PHONE_DIR/home RUST_LOG=info SUMMIT_TRUST__AUTO_TRUST=true \
+PHONE_PID="$("$ADB" shell "cd $PHONE_DIR || exit 1; mkdir -p home/received; \
+    HOME=$PHONE_DIR/home RUST_LOG=info SUMMIT_TRUST__AUTO_TRUST=true SUMMIT_NETWORK__API_PORT=$PHONE_API \
     SUMMIT_FILE_TRANSFER__STORAGE_PATH=$PHONE_DIR/home/received \
-    $SETSID nohup ./summitd $PHONE_IFACE > summitd.log 2>&1 < /dev/null &"
-"$ADB" forward "tcp:$FWD_API" tcp:9001 >/dev/null
+    $SETSID nohup ./summitd $PHONE_IFACE > summitd.log 2>&1 < /dev/null & echo \$!" | tr -d '\r')"
+[[ "$PHONE_PID" =~ ^[0-9]+$ ]] || { log "could not start phone daemon"; exit 2; }
+"$ADB" forward --no-rebind "tcp:$FWD_API" "tcp:$PHONE_API" >/dev/null || { log "adb forward unavailable"; exit 2; }
+FORWARDED=1
 
 # Host daemon, isolated from any real install on this machine.
 env -u XDG_CONFIG_HOME -u XDG_DATA_HOME HOME="$HOST_HOME" RUST_LOG=info \
@@ -182,9 +198,9 @@ both_sessions() { has_session host_api "$PHONE_KEY" && has_session phone_api "$H
 run_session_stages() { # run_session_stages <suffix>
     local sfx="$1" nonce="$RANDOM$RANDOM"
     stage "session$sfx" "Noise session established (both sides)$sfx" both_sessions
-    send_msg host_api "$PHONE_KEY" "h2p-$nonce"
+    if send_msg host_api "$PHONE_KEY" "h2p-$nonce"; then RESULT[accept_h2p$sfx]=PASS; log "  PASS  sender accepted host -> phone$sfx"; else RESULT[accept_h2p$sfx]=FAIL; log "  FAIL  sender accepted host -> phone$sfx"; fi
     stage "msg_h2p$sfx" "message host -> phone$sfx" got_msg phone_api "$HOST_KEY" "h2p-$nonce"
-    send_msg phone_api "$HOST_KEY" "p2h-$nonce"
+    if send_msg phone_api "$HOST_KEY" "p2h-$nonce"; then RESULT[accept_p2h$sfx]=PASS; log "  PASS  sender accepted phone -> host$sfx"; else RESULT[accept_p2h$sfx]=FAIL; log "  FAIL  sender accepted phone -> host$sfx"; fi
     stage "msg_p2h$sfx" "message phone -> host$sfx" got_msg host_api "$PHONE_KEY" "p2h-$nonce"
 }
 
@@ -202,7 +218,55 @@ file_arrived() {
 }
 STAGE_TIMEOUT=$((STAGE_TIMEOUT * 2)) stage file "1 MiB file host -> phone (hash verified)" file_arrived
 
+transfer_arrived() {
+    local actual
+    if [[ "$1" == h2p ]]; then
+        actual="$("$ADB" shell "sha256sum $PHONE_DIR/home/received/$2 2>/dev/null" | tr -d '\r' | cut -d' ' -f1)"
+    else
+        actual="$(sha256sum "$HOST_HOME/received/$2" 2>/dev/null | cut -d' ' -f1)"
+    fi
+    [[ "$actual" == "$3" ]]
+}
+
+fresh_transfer() {
+    local direction="$1" label="$2" name="${1}-${2}-$RANDOM$RANDOM.bin" hash start api key
+    head -c 65536 /dev/urandom >"$OUT/$name"
+    hash="$(sha256sum "$OUT/$name" | cut -d' ' -f1)"
+    if [[ "$direction" == h2p ]]; then api=host_api; key="$PHONE_KEY"; else api=phone_api; key="$HOST_KEY"; fi
+    start=$SECONDS
+    if "$api" /send -X POST -F "file=@$OUT/$name" -F "target={\"type\":\"peer\",\"public_key\":\"$key\"};type=application/json" >"$OUT/$name.response" &&
+       json "bool(d.get('chunks_sent'))" <"$OUT/$name.response" | grep -q True; then
+        RESULT["accept_file_${direction}_${label}"]=PASS
+        log "  PASS  $label $direction sender accepted file"
+    else
+        RESULT["accept_file_${direction}_${label}"]=FAIL
+        log "  FAIL  $label $direction sender accepted file"
+    fi
+    if wait_until "$STAGE_TIMEOUT" transfer_arrived "$direction" "$name" "$hash"; then
+        RESULT["file_${direction}_${label}"]=PASS
+        log "  PASS  $label $direction fresh file hash verified in $((SECONDS-start))s"
+    else
+        RESULT["file_${direction}_${label}"]=FAIL
+        log "  FAIL  $label $direction fresh file hash not verified after $((SECONDS-start))s"
+    fi
+}
+
 if ((SCREEN_OFF > 0)); then
+    log "awake idle control for ${SCREEN_OFF}s (screen held on while plugged in)…"
+    # Hold the screen on for the control so it can't time out mid-idle; restore
+    # the user's setting afterwards. Fake adb (dry-run) prints nothing here.
+    STAY_ON="$("$ADB" shell settings get global stay_on_while_plugged_in 2>/dev/null | tr -d '\r')"
+    "$ADB" shell input keyevent KEYCODE_WAKEUP
+    "$ADB" shell svc power stayon true >/dev/null 2>&1
+    sleep "$SCREEN_OFF"
+    if [[ "$STAY_ON" =~ ^[0-9]+$ ]]; then
+        "$ADB" shell settings put global stay_on_while_plugged_in "$STAY_ON" >/dev/null 2>&1
+    else
+        "$ADB" shell svc power stayon false >/dev/null 2>&1
+    fi
+    run_session_stages " [awake idle]"
+    fresh_transfer h2p awake
+    fresh_transfer p2h awake
     log ""
     log "screen off for ${SCREEN_OFF}s (Doze / Wi-Fi power-save filters)…"
     "$ADB" shell input keyevent KEYCODE_SLEEP
@@ -210,6 +274,9 @@ if ((SCREEN_OFF > 0)); then
     MISS=WARN stage still_hears " -> phone still hears host with screen off" hears phone_api "$HOST_KEY"
     run_session_stages " [screen off]"
     "$ADB" shell input keyevent KEYCODE_WAKEUP
+    log "post-wake fresh transfers (same daemon generation):"
+    fresh_transfer h2p wake
+    fresh_transfer p2h wake
 fi
 
 # ── Diagnosis ─────────────────────────────────────────────────────────────────
